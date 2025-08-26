@@ -3,12 +3,14 @@ Post Service API Routes
 MSA 환경에서 독립적으로 동작하는 Post 서비스 API입니다.
 """
 
+import boto3
+import os
 from flask import Blueprint, request, jsonify, abort, current_app
-from .models import db, Post, PostReaction, Category
+from .models import db, Post, Like, Category, User
 from .services import PostService
 from .validators import PostValidator
+# from .utils import jwt_required  # 임시로 주석 처리
 import uuid
-import os
 import requests
 import json
 from werkzeug.utils import secure_filename
@@ -17,7 +19,18 @@ import io
 from datetime import datetime
 from functools import wraps
 
-bp = Blueprint('post', __name__)
+bp = Blueprint('api', __name__, url_prefix='/api/v1')
+
+# AWS Cognito 설정
+cognito_client = boto3.client(
+    'cognito-idp',
+    region_name='ap-northeast-2',
+    aws_access_key_id=os.getenv('AWS_ACCESS_KEY_ID'),
+    aws_secret_access_key=os.getenv('AWS_SECRET_ACCESS_KEY')
+)
+
+USER_POOL_ID = 'ap-northeast-2_nneGIIVuJ'
+CLIENT_ID = '2v16jp80jce0c40neuuhtlgg8t'
 
 # ============================================================================
 # 유틸리티 함수들
@@ -268,19 +281,17 @@ def list_posts():
         items = [{
             "id": p.id,
             "title": p.title,
+            "content": p.content,  # content 필드 추가
             "content_md": p.content_md,
             "content_s3url": p.content_s3url,
+            "author": p.author,  # author 필드 추가
             "author_id": p.author_id,
+            "category": p.category,  # 카테고리 이름 (문자열)
             "visibility": p.visibility,
             "status": p.status,
             "view_count": p.view_count,
             "like_count": p.like_count,
             "comment_count": p.comment_count,
-            "category": {
-                "id": p.category.id,
-                "name": p.category.name,
-                "description": p.category.description
-            } if p.category else None,
             "created_at": p.created_at.isoformat(),
             "updated_at": p.updated_at.isoformat() if p.updated_at else None
         } for p in pagination.items]
@@ -297,6 +308,25 @@ def list_posts():
     except Exception as e:
         current_app.logger.error(f"Error in list_posts: {str(e)}")
         return api_error("게시글 목록 조회 중 오류가 발생했습니다", 500)
+
+# IP 기반 중복 조회 방지를 위한 간단한 메모리 캐시
+_view_cache = {}
+
+def _should_increment_view(post_id, client_ip):
+    """클라이언트 IP 기반으로 조회수 증가 여부 결정"""
+    cache_key = f"{post_id}_{client_ip}"
+    current_time = datetime.utcnow()
+    
+    # 캐시에서 마지막 조회 시간 확인
+    if cache_key in _view_cache:
+        last_view_time = _view_cache[cache_key]
+        # 2분(120초) 이내 재조회 시 증가 방지
+        if (current_time - last_view_time).total_seconds() < 120:
+            return False
+    
+    # 조회 시간 업데이트
+    _view_cache[cache_key] = current_time
+    return True
 
 @bp.route('/posts/<post_id>', methods=['GET'])
 def get_post(post_id):
@@ -324,25 +354,28 @@ def get_post(post_id):
         if not post:
             return api_error("게시글을 찾을 수 없습니다", 404)
             
-        post.view_count += 1
-        db.session.commit()
+        # 클라이언트 IP 기반 중복 조회 방지
+        client_ip = request.remote_addr or request.environ.get('HTTP_X_FORWARDED_FOR', 'unknown')
+        should_increment = _should_increment_view(post_id, client_ip)
+        
+        if should_increment:
+            post.view_count += 1
+            db.session.commit()
         
         data = {
             "id": post.id,
             "title": post.title,
+            "content": post.content,  # content 필드 추가
             "content_md": post.content_md,
             "content_s3url": post.content_s3url,
+            "author": post.author,  # author 필드 추가
             "author_id": post.author_id,
+            "category": post.category,  # 카테고리 이름 (문자열)
             "visibility": post.visibility,
             "status": post.status,
             "view_count": post.view_count,
             "like_count": post.like_count,
             "comment_count": post.comment_count,
-            "category": {
-                "id": post.category.id,
-                "name": post.category.name,
-                "description": post.category.description
-            } if post.category else None,
             "created_at": post.created_at.isoformat(),
             "updated_at": post.updated_at.isoformat() if post.updated_at else None
         }
@@ -358,101 +391,53 @@ def get_post(post_id):
 
 
 @bp.route('/posts', methods=['POST'])
+# @jwt_required  # 임시로 주석 처리
 def create_post():
-    """
-    게시글 생성
-    ---
-    tags:
-      - Posts
-    parameters:
-      - name: body
-        in: body
-        required: true
-        schema:
-          type: object
-          required:
-            - title
-            - author_id
-          properties:
-            title:
-              type: string
-              description: 게시글 제목
-            content_md:
-              type: string
-              description: 마크다운 내용
-            content_s3url:
-              type: string
-              description: S3 URL
-            author_id:
-              type: string
-              description: 작성자 ID
-            visibility:
-              type: string
-              enum: [PUBLIC, PRIVATE, UNLISTED]
-              default: PUBLIC
-            status:
-              type: string
-              enum: [PUBLISHED, DRAFT]
-              default: DRAFT
-    responses:
-      201:
-        description: 게시글 생성 성공
-      400:
-        description: 잘못된 요청 데이터
-    """
+    """게시글 작성 - 임시로 인증 없이 가능"""
     try:
-        data = request.get_json(force=True, silent=False)
-        title = (data.get('title') or '').strip()
-        content_md = (data.get('content_md') or '').strip()
-        content_s3url = data.get('content_s3url', '').strip()
-        author_id = data.get('author_id')
-        visibility = data.get('visibility', 'PUBLIC')
-        status = data.get('status', 'DRAFT')
+        data = request.get_json()
         
-        category_id = data.get('category_id')
-        if not title or not author_id or not category_id:
-            return api_error("제목, 작성자 ID, 카테고리는 필수입니다", 400)
+        if not data:
+            return jsonify({'error': '요청 데이터가 없습니다.'}), 400
         
-        # 카테고리 존재 여부 확인
-        category = Category.query.get(category_id)
-        if not category:
-            return api_error("존재하지 않는 카테고리입니다", 400)
-
-        # MSA: User 서비스에서 사용자 존재 여부 확인
-        if not validate_user_exists(author_id):
-            return api_error("존재하지 않는 사용자입니다", 400)
-
-        post = Post(
-            id=generate_id(),
-            title=title,
-            content_md=content_md if content_md else None,
-            content_s3url=content_s3url if content_s3url else None,
-            author_id=author_id,
-            category_id=category_id,
-            visibility=visibility,
-            status=status
+        # 필수 필드 검증
+        required_fields = ['title', 'content', 'category']
+        for field in required_fields:
+            if not data.get(field):
+                return jsonify({'error': f'{field} 필드가 필요합니다.'}), 400
+        
+        # 사용자 정보 (임시로 요청에서 추출)
+        username = data.get('author', 'Anonymous')
+        
+        # 게시글 생성
+        new_post = Post(
+            title=data['title'],
+            content=data['content'],
+            author=username,
+            category=data['category']
         )
         
-        db.session.add(post)
-        
+        db.session.add(new_post)
         db.session.commit()
         
-        # MSA: Notification 서비스로 사용자 활동 알림
-        notify_user_activity(author_id, "POST_CREATED", {
-            "post_id": post.id,
-            "title": post.title
-        })
-        
-        return api_response(
-            data={"id": post.id}, 
-            message="게시글이 성공적으로 생성되었습니다", 
-            status_code=201
-        )
+        # 성공 응답
+        return jsonify({
+            'success': True,
+            'message': '게시글이 성공적으로 작성되었습니다.',
+            'data': {
+                'id': new_post.id,
+                'title': new_post.title,
+                'content': new_post.content,
+                'author': new_post.author,
+                'category': new_post.category,
+                'created_at': new_post.created_at.isoformat() if new_post.created_at else None
+            }
+        }), 201
         
     except Exception as e:
+        current_app.logger.error(f'게시글 작성 중 오류: {str(e)}')
         db.session.rollback()
-        current_app.logger.error(f"Error in create_post: {str(e)}")
-        return api_error("게시글 생성 중 오류가 발생했습니다", 500)
+        return jsonify({'error': '게시글 작성 중 오류가 발생했습니다.'}), 500
 
 @bp.route('/posts/<post_id>', methods=['PUT', 'PATCH'])
 def update_post(post_id):
@@ -607,30 +592,45 @@ def like_post(post_id):
         description: 이미 좋아요를 누른 게시글
     """
     try:
+        current_app.logger.info(f"좋아요 요청 - post_id: {post_id}")
+        
         post = Post.query.get(post_id)
         if not post:
+            current_app.logger.warning(f"게시글을 찾을 수 없습니다: {post_id}")
             return api_error("게시글을 찾을 수 없습니다", 404)
         
+        current_app.logger.info(f"게시글 조회 성공: {post.id}")
+        
         data = request.get_json(force=True, silent=False)
+        current_app.logger.info(f"요청 데이터: {data}")
+        
         user_id = data.get('user_id')
+        current_app.logger.info(f"추출된 user_id: {user_id}")
         
         if not user_id:
+            current_app.logger.warning("사용자 ID가 없습니다")
             return api_error("사용자 ID는 필수입니다", 400)
         
         # 이미 좋아요를 누른 경우
-        existing_reaction = PostReaction.query.filter_by(post_id=post_id, user_id=user_id).first()
-        if existing_reaction:
-            return api_error("이미 좋아요를 누른 게시글입니다", 409)
-        
-        # 새 좋아요 추가
-        reaction = PostReaction(post_id=post_id, user_id=user_id)
-        db.session.add(reaction)
-        post.like_count += 1
+        existing_like = Like.query.filter_by(post_id=post_id, user_id=user_id).first()
+        if existing_like:
+            # 좋아요 취소
+            db.session.delete(existing_like)
+            post.like_count = max(0, post.like_count - 1)
+            action = "removed"
+        else:
+            # 새 좋아요 추가
+            new_like = Like(post_id=post_id, user_id=user_id)
+            db.session.add(new_like)
+            post.like_count += 1
+            action = "added"
         
         db.session.commit()
         return api_response(data={
             "like_count": post.like_count,
-            "message": "좋아요가 추가되었습니다"
+            "is_liked": action == "added",
+            "action": action,
+            "message": f"좋아요가 {action}되었습니다"
         })
         
     except Exception as e:
@@ -811,6 +811,327 @@ def create_tag():
 # ============================================================================
 # 이미지 관리 API
 # ============================================================================
+
+# ============================================================================
+# User API (사용자 등록 및 인증)
+# ============================================================================
+
+@bp.route('/users/register', methods=['POST'])
+def register_user():
+    """사용자 회원가입 - Cognito에서 처리하도록 안내"""
+    try:
+        data = request.get_json()
+        
+        if not data:
+            return jsonify({'error': '요청 데이터가 없습니다.'}), 400
+        
+        # 필수 필드 검증
+        required_fields = ['username', 'email', 'password']
+        for field in required_fields:
+            if not data.get(field):
+                return jsonify({'error': f'{field} 필드가 필요합니다.'}), 400
+        
+        username = data['username']
+        email = data['email']
+        password = data['password']
+        phone = data.get('phone', '')
+        
+        # 기존 사용자 확인 (로컬 DB)
+        existing_user = User.query.filter(
+            (User.username == username) | (User.email == email)
+        ).first()
+        
+        if existing_user:
+            if existing_user.username == username:
+                return jsonify({'error': '이미 사용 중인 아이디입니다.'}), 409
+            else:
+                return jsonify({'error': '이미 사용 중인 이메일입니다.'}), 409
+        
+        # 로컬 DB에 사용자 정보 저장 (Cognito와 동기화용)
+        new_user = User(
+            username=username,
+            email=email,
+            phone=phone
+        )
+        new_user.set_password(password)
+        
+        db.session.add(new_user)
+        db.session.commit()
+        
+        # 성공 응답 - Cognito에서 계정 생성 안내
+        return jsonify({
+            'message': '회원가입이 완료되었습니다.',
+            'user_id': new_user.id,
+            'next_step': 'Cognito에서 동일한 계정으로 로그인해주세요.'
+        }), 201
+            
+    except Exception as e:
+        current_app.logger.error(f'회원가입 처리 중 오류: {str(e)}')
+        return jsonify({'error': '서버 오류가 발생했습니다.'}), 500
+
+@bp.route('/users/login', methods=['POST'])
+def login_user():
+    """
+    사용자 로그인
+    ---
+    tags:
+      - Users
+    parameters:
+      - name: body
+        in: body
+        required: true
+        schema:
+          type: object
+          required:
+            - username
+            - password
+          properties:
+            username:
+              type: string
+              description: 사용자명 또는 이메일
+            password:
+              type: string
+              description: 비밀번호
+    responses:
+      200:
+        description: 로그인 성공
+      400:
+        description: 잘못된 요청 데이터
+      401:
+        description: 인증 실패
+    """
+    try:
+        data = request.get_json(force=True, silent=False)
+        
+        username_or_email = (data.get('username') or '').strip()
+        password = data.get('password', '')
+        
+        if not username_or_email or not password:
+            return api_error("사용자명과 비밀번호를 입력해주세요", 400)
+        
+        # 사용자명 또는 이메일로 사용자 찾기
+        user = User.query.filter(
+            (User.username == username_or_email) | (User.email == username_or_email)
+        ).first()
+        
+        if not user or not user.check_password(password):
+            return api_error("사용자명 또는 비밀번호가 올바르지 않습니다", 401)
+        
+        if not user.is_active:
+            return api_error("비활성화된 계정입니다", 401)
+        
+        # 로그인 성공 - 사용자 정보 반환
+        user_data = user.to_dict()
+        
+        return api_response(
+            data=user_data,
+            message="로그인에 성공했습니다"
+        )
+        
+    except Exception as e:
+        current_app.logger.error(f"Error in login_user: {str(e)}")
+        return api_error("로그인 중 오류가 발생했습니다", 500)
+
+@bp.route('/users/<user_id>', methods=['GET'])
+def get_user(user_id):
+    """
+    사용자 정보 조회
+    ---
+    tags:
+      - Users
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        type: string
+        description: 사용자 ID
+    responses:
+      200:
+        description: 사용자 정보 조회 성공
+      404:
+        description: 사용자를 찾을 수 없음
+    """
+    try:
+        user = User.query.get(user_id)
+        
+        if not user:
+            return api_error("사용자를 찾을 수 없습니다", 404)
+        
+        user_data = user.to_dict()
+        
+        return api_response(data=user_data)
+        
+    except Exception as e:
+        current_app.logger.error(f"Error in get_user: {str(e)}")
+        return api_error("사용자 정보 조회 중 오류가 발생했습니다", 500)
+
+@bp.route('/users/<user_id>', methods=['PUT'])
+def update_user(user_id):
+    """
+    사용자 정보 수정
+    ---
+    tags:
+      - Users
+    parameters:
+      - name: user_id
+        in: path
+        required: true
+        type: string
+        description: 사용자 ID
+      - name: body
+        in: body
+        required: true
+        schema:
+          type: object
+          properties:
+            phone:
+              type: string
+              description: 전화번호
+            profile_image_url:
+              type: string
+              description: 프로필 이미지 URL
+    responses:
+      200:
+        description: 사용자 정보 수정 성공
+      404:
+        description: 사용자를 찾을 수 없음
+    """
+    try:
+        user = User.query.get(user_id)
+        
+        if not user:
+            return api_error("사용자를 찾을 수 없습니다", 404)
+        
+        data = request.get_json(force=True, silent=False)
+        
+        # 수정 가능한 필드들
+        if 'phone' in data:
+            user.phone = (data['phone'] or '').strip() or None
+        
+        if 'profile_image_url' in data:
+            user.profile_image_url = (data['profile_image_url'] or '').strip() or None
+        
+        db.session.commit()
+        
+        user_data = user.to_dict()
+        
+        return api_response(
+            data=user_data,
+            message="사용자 정보가 수정되었습니다"
+        )
+        
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"Error in update_user: {str(e)}")
+        return api_error("사용자 정보 수정 중 오류가 발생했습니다", 500)
+
+@bp.route('/posts/<post_id>/like', methods=['POST'])
+def toggle_like(post_id):
+    """게시글 좋아요 토글 (좋아요 추가/제거)"""
+    try:
+        # JWT 토큰에서 사용자 ID 추출 (임시로 request body에서 가져옴)
+        data = request.get_json()
+        current_app.logger.info(f"좋아요 요청 데이터: {data}")
+        
+        user_id = data.get('user_id')
+        current_app.logger.info(f"추출된 user_id: {user_id}")
+        
+        if not user_id:
+            current_app.logger.warning("사용자 ID가 없습니다.")
+            return jsonify({
+                "success": False,
+                "message": "사용자 ID가 필요합니다."
+            }), 400
+
+        # 게시글 존재 확인
+        post = Post.query.get(post_id)
+        current_app.logger.info(f"게시글 조회 결과: {post.id if post else 'None'}")
+        
+        if not post:
+            current_app.logger.warning(f"게시글을 찾을 수 없습니다: {post_id}")
+            return jsonify({
+                "success": False,
+                "message": "게시글을 찾을 수 없습니다."
+            }), 404
+
+        # 기존 좋아요 확인
+        existing_like = Like.query.filter_by(
+            post_id=post_id, 
+            user_id=user_id
+        ).first()
+        
+        current_app.logger.info(f"기존 좋아요 상태: {existing_like.id if existing_like else 'None'}")
+
+        if existing_like:
+            # 좋아요 취소
+            current_app.logger.info("좋아요 취소 처리")
+            db.session.delete(existing_like)
+            post.like_count = max(0, post.like_count - 1)  # 음수가 되지 않도록
+            action = "removed"
+        else:
+            # 좋아요 추가
+            current_app.logger.info("좋아요 추가 처리")
+            new_like = Like(
+                post_id=post_id,
+                user_id=user_id
+            )
+            db.session.add(new_like)
+            post.like_count += 1
+            action = "added"
+
+        db.session.commit()
+        current_app.logger.info(f"좋아요 처리 완료: {action}, 현재 좋아요 수: {post.like_count}")
+
+        return jsonify({
+            "success": True,
+            "message": f"좋아요가 {action}되었습니다.",
+            "data": {
+                "action": action,
+                "like_count": post.like_count,
+                "is_liked": action == "added"
+            }
+        })
+
+    except Exception as e:
+        db.session.rollback()
+        current_app.logger.error(f"좋아요 토글 중 오류: {str(e)}")
+        return jsonify({
+            "success": False,
+            "message": "좋아요 처리 중 오류가 발생했습니다."
+        }), 500
+
+@bp.route('/posts/<post_id>/like/status', methods=['GET'])
+def get_like_status(post_id):
+    """사용자의 게시글 좋아요 상태 확인"""
+    try:
+        user_id = request.args.get('user_id')
+        
+        if not user_id:
+            return jsonify({
+                "success": False,
+                "message": "사용자 ID가 필요합니다."
+            }), 400
+
+        # 좋아요 상태 확인
+        like = Like.query.filter_by(
+            post_id=post_id, 
+            user_id=user_id
+        ).first()
+
+        return jsonify({
+            "success": True,
+            "data": {
+                "is_liked": like is not None
+            }
+        })
+
+    except Exception as e:
+        current_app.logger.error(f"좋아요 상태 확인 중 오류: {str(e)}")
+        return jsonify({
+            "success": False,
+            "message": "좋아요 상태 확인 중 오류가 발생했습니다."
+        }), 500
+
 
 
 

@@ -2,14 +2,20 @@
 # MSA 환경에서 Post 서비스 구축을 위한 핵심 패키지들
 
 # Flask 웹 프레임워크 (API 서버)
-Flask==3.1.1
+Flask==2.3.3
 
-# 데이터베이스 연동 (SQLite)
-Flask-SQLAlchemy==3.1.1
+# 데이터베이스 연동 (MySQL)
+Flask-SQLAlchemy==3.0.5
 Flask-Migrate==4.1.0
+PyMySQL==1.1.0
+cryptography==41.0.7
+boto3==1.34.0
+
+# JWT 검증 (Cognito 토큰)
+python-jose[cryptography]==3.3.0
 
 # 이미지 처리 (S3 연동 시 필요)
-Pillow
+Pillow==10.0.1
 
 # HTTP 클라이언트 (MSA 서비스 간 통신)
 requests
@@ -18,7 +24,7 @@ requests
 boto3
 
 # 개발 도구
-python-dotenv
+python-dotenv==1.0.0
 
 # API 관련 추가 패키지
 Flask-CORS==4.0.0

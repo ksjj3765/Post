@@ -26,10 +26,9 @@ def create_app(config_class=None):
     if config_class:
         app.config.from_object(config_class)
     else:
-        # 기본 설정
-        app.config['SECRET_KEY'] = 'dev-secret-key-change-in-production'
-        app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///post_service.db'
-        app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+        # 기본 설정 (config.py의 Config 클래스 사용)
+        from config import Config
+        app.config.from_object(Config)
 
     # 이미지 업로드 설정 (개발: 로컬, 운영: S3)
     app.config['UPLOAD_FOLDER'] = os.path.join(app.root_path, 'uploads')
